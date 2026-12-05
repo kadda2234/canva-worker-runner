@@ -147,7 +147,12 @@ def normalize_email(email):
 def extract_user_id(item):
     if not isinstance(item, dict):
         return None
-    return item.get("A") or item.get("id") or item.get("userId")
+    if item.get("A"):
+        return item.get("A")
+    user_obj = (item.get("C") or {}).get("user") if isinstance(item.get("C"), dict) else None
+    if isinstance(user_obj, dict) and user_obj.get("id"):
+        return user_obj.get("id")
+    return item.get("id") or item.get("userId")
 
 
 def item_matches_email(item, email_low, norm_target):
@@ -168,25 +173,28 @@ def fetch_search_page(session, headers, url):
     return parse_canva_json(resp.text)
 
 
-def find_member_id(session, cookie_str, email, allow_full_scan=True):
+def find_member_id(session, cookie_str, email):
     headers, brand_id = build_headers(cookie_str, "searchbrandmembers")
     email_low = email.strip().lower()
     norm_target = normalize_email(email_low)
     prefix_low = email_low.split("@")[0]
 
-    print(f"[DEBUG] Searching {email_low} in brand={brand_id}")
+    # Exact Canva People search parameter: profileInformationQuery
+    queries = [email_low]
+    if norm_target != email_low:
+        queries.append(norm_target)
 
-    search_urls = [
-        ("email_true", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}"),
-        ("email_bare", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}"),
-        ("prefix", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(prefix_low)}"),
-    ]
-
-    for tag, url in search_urls:
+    for q_val in queries:
+        url = (
+            "https://www.canva.com/_ajax/profilesearch/search_brand_members"
+            f"?profileInformationQuery={quote(q_val)}&searchEmail&projection=B&projection=C&projection=D&limit=50"
+        )
         data = fetch_search_page(session, headers, url)
         results = data.get("results") or []
-        sample = json.dumps(results[0])[:220] if results else "EMPTY"
-        print(f"[DEBUG] query={tag} keys={list(data.keys())} count={len(results)} sample={sample}")
+        print(f"[SEARCH] brand={brand_id} query={q_val} count={len(results)}")
+
+        if len(results) == 0:
+            continue
 
         for item in results:
             if item_matches_email(item, email_low, norm_target):
@@ -194,44 +202,19 @@ def find_member_id(session, cookie_str, email, allow_full_scan=True):
                 if uid:
                     return uid
 
-        if tag in ("email_true", "email_bare") and len(results) == 1:
+        # Exact email query returned a single member (Canva hides email field in projection=B,C,D)
+        if len(results) == 1:
             uid = extract_user_id(results[0])
             if uid:
                 return uid
 
-    if not allow_full_scan:
-        return None
-
-    base_list_url = "https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=100"
-    continuation = None
-    seen_tokens = set()
-    total_scanned = 0
-
-    for page in range(1, 16):
-        url = f"{base_list_url}&continuation={quote(str(continuation))}" if continuation else base_list_url
-        data = fetch_search_page(session, headers, url)
-        results = data.get("results") or []
-        total_scanned += len(results)
-
-        if page == 1:
-            sample = json.dumps(results[0])[:220] if results else "EMPTY"
-            non_result_meta = {k: str(v)[:60] for k, v in data.items() if k != "results"}
-            print(f"[DEBUG] fullscan page=1 count={len(results)} meta={non_result_meta} sample={sample}")
-
         for item in results:
-            if item_matches_email(item, email_low, norm_target):
+            blob = json.dumps(item).lower()
+            if f'"{prefix_low}"' in blob or prefix_low in blob:
                 uid = extract_user_id(item)
                 if uid:
                     return uid
 
-        next_token = data.get("continuation") or data.get("nextContinuation") or data.get("cursor") or data.get("next")
-        if not next_token or next_token in seen_tokens or len(results) == 0:
-            break
-        seen_tokens.add(next_token)
-        continuation = next_token
-        time.sleep(0.35)
-
-    print(f"[DEBUG] fullscan finished total_scanned={total_scanned} for {email_low}")
     return None
 
 
@@ -245,7 +228,7 @@ def find_member_across_other_teams(exclude_team_id, email):
             continue
         try:
             other_sess = requests.Session(impersonate="chrome")
-            uid = find_member_id(other_sess, other_cookie, email, allow_full_scan=False)
+            uid = find_member_id(other_sess, other_cookie, email)
             if uid:
                 return tid, other_cookie, other_sess, uid
         except Exception:
@@ -315,7 +298,7 @@ def process_once():
                 canva_uid = user.get("canvaUserId")
 
                 if not canva_uid:
-                    canva_uid = find_member_id(session, cookie_str, email, allow_full_scan=True)
+                    canva_uid = find_member_id(session, cookie_str, email)
 
                     if not canva_uid:
                         alt_tid, alt_cookie, alt_sess, alt_uid = find_member_across_other_teams(team_id, email)
