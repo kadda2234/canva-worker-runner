@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import base64
@@ -8,8 +9,15 @@ from curl_cffi import requests
 REDIS_URL = (os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
 REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN") or ""
 HOURS_24_MS = 24 * 60 * 60 * 1000
-WARM_SECONDS = 75
+WARM_SECONDS = 90  # Aluth requests awoth ikmanata ganna 90s aharila innawa
 DEFAULT_TEAM_ID = "team_default"
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+
+NOT_FOUND_ERROR_MSG = (
+    "We couldn't find this email in the Canva team yet. "
+    "Please click '1. Join Team (Student)' first, make sure you are signed into Canva "
+    "with this exact email, and try again."
+)
 
 
 def redis_cmd(*args):
@@ -96,7 +104,7 @@ def build_headers(cookie_str, request_name):
     brand_id = cb or brand_from_cau
 
     if not caz or not brand_id:
-        raise ValueError("Canva Cookie eke CAZ ho CB adui. Aluth full cookie ekak paste karanna.")
+        raise ValueError("Canva cookie is missing CAZ or CB. Please paste a fresh full cookie.")
 
     headers = {
         "Accept": "*/*",
@@ -125,37 +133,115 @@ def parse_canva_json(text):
     return json.loads(cleaned)
 
 
-def find_member_id(session, cookie_str, email):
+def normalize_email(email):
+    e = str(email or "").strip().lower()
+    if "@" not in e:
+        return e
+    local, domain = e.split("@", 1)
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.split("+", 1)[0].replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
+
+
+def extract_user_id(item):
+    if not isinstance(item, dict):
+        return None
+    return item.get("A") or item.get("id") or item.get("userId")
+
+
+def item_matches_email(item, email_low, norm_target):
+    blob = json.dumps(item).lower()
+    if email_low in blob:
+        return True
+    for found in EMAIL_RE.findall(blob):
+        if normalize_email(found) == norm_target:
+            return True
+    return False
+
+
+def fetch_search_page(session, headers, url):
+    resp = session.get(url, headers=headers, timeout=25)
+    if resp.status_code in (401, 403):
+        raise RuntimeError(f"Canva Auth/Cloudflare block ({resp.status_code}). Cookie may have expired.")
+    resp.raise_for_status()
+    return parse_canva_json(resp.text)
+
+
+def find_member_id(session, cookie_str, email, allow_full_scan=True):
     headers, _ = build_headers(cookie_str, "searchbrandmembers")
-    urls = [
-        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=50&query={quote(email)}",
-        "https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=100",
-    ]
-    email_low = email.lower()
+    email_low = email.strip().lower()
+    norm_target = normalize_email(email_low)
     prefix_low = email_low.split("@")[0]
 
-    for idx, url in enumerate(urls):
-        resp = session.get(url, headers=headers, timeout=25)
-        if resp.status_code in (401, 403):
-            raise RuntimeError(f"Canva Auth/Cloudflare block ({resp.status_code}). Cookie expire wela wenna puluwan.")
-        resp.raise_for_status()
-        data = parse_canva_json(resp.text)
+    # 1. Fast targeted searches (full email, searchEmail=true, and username prefix)
+    search_urls = [
+        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}",
+        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}",
+        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(prefix_low)}",
+    ]
+
+    for idx, url in enumerate(search_urls):
+        data = fetch_search_page(session, headers, url)
         results = data.get("results") or []
 
         for item in results:
-            blob = json.dumps(item).lower()
-            if email_low in blob:
-                return item.get("A")
+            if item_matches_email(item, email_low, norm_target):
+                uid = extract_user_id(item)
+                if uid:
+                    return uid
 
-        if idx == 0 and len(results) == 1 and results[0].get("A"):
-            return results[0].get("A")
+        # Exact email query returned exactly 1 user (even if Canva masked email in projection)
+        if idx in (0, 1) and len(results) == 1:
+            uid = extract_user_id(results[0])
+            if uid:
+                return uid
+
+    if not allow_full_scan:
+        return None
+
+    # 2. Full paginated member scan (handles >100 members and freshly joined LTI users not yet indexed)
+    base_list_url = "https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=100"
+    continuation = None
+    seen_tokens = set()
+
+    for _ in range(15):  # Up to 1,500 members
+        url = f"{base_list_url}&continuation={quote(str(continuation))}" if continuation else base_list_url
+        data = fetch_search_page(session, headers, url)
+        results = data.get("results") or []
 
         for item in results:
-            blob = json.dumps(item).lower()
-            if f'"{prefix_low}"' in blob or f"{prefix_low}" in blob:
-                return item.get("A")
+            if item_matches_email(item, email_low, norm_target):
+                uid = extract_user_id(item)
+                if uid:
+                    return uid
+
+        next_token = data.get("continuation") or data.get("nextContinuation") or data.get("cursor")
+        if not next_token or next_token in seen_tokens or len(results) == 0:
+            break
+        seen_tokens.add(next_token)
+        continuation = next_token
+        time.sleep(0.35)
 
     return None
+
+
+def find_member_across_other_teams(exclude_team_id, email):
+    all_teams = redis_hgetall("portal_teams")
+    for tid in all_teams.keys():
+        if tid == exclude_team_id:
+            continue
+        other_cookie = get_team_cookie(tid)
+        if not other_cookie:
+            continue
+        try:
+            other_sess = requests.Session(impersonate="chrome")
+            uid = find_member_id(other_sess, other_cookie, email, allow_full_scan=False)
+            if uid:
+                return tid, other_cookie, other_sess, uid
+        except Exception:
+            continue
+    return None, None, None, None
 
 
 def update_member_role(session, cookie_str, canva_user_id, target_role):
@@ -168,51 +254,18 @@ def update_member_role(session, cookie_str, canva_user_id, target_role):
     }
     resp = session.post(url, headers=headers, json=payload, timeout=25)
     if resp.status_code in (401, 403):
-        raise RuntimeError(f"Role update blocked ({resp.status_code}). Cookie refresh karanna.")
+        raise RuntimeError(f"Role update blocked ({resp.status_code}). Please refresh the team cookie.")
     resp.raise_for_status()
     return True
 
 
-def migrate_queues_once():
-    # Runs only once ever to move existing pending/active users into the fast Smart Queues
-    if redis_cmd("GET", "dc_q:migrated_v1"):
-        return
-    print("[QUEUE MIGRATION] Seeding dc_q:pending & dc_q:expiring from existing users...")
+def process_once():
     all_raw = redis_hgetall("portal_users")
-    for email, val in all_raw.items():
-        user = json.loads(val) if isinstance(val, str) else val
-        role = user.get("role")
-        expires_at = int(user.get("expiresAt") or 0)
-        if role == "pending_teacher":
-            redis_cmd("SADD", "dc_q:pending", email)
-        elif role == "teacher" and expires_at > 0:
-            redis_cmd("ZADD", "dc_q:expiring", str(expires_at), email)
-    redis_cmd("SET", "dc_q:migrated_v1", "1")
-    print("[QUEUE MIGRATION] Done.")
-
-
-def process_once(failed_teams):
     now = int(time.time() * 1000)
 
-    # Smart Queues: Read ONLY pending & expired emails (never HGETALL 50k users!)
-    pending_list = redis_cmd("SMEMBERS", "dc_q:pending") or []
-    expired_list = redis_cmd("ZRANGEBYSCORE", "dc_q:expiring", "0", str(now)) or []
-
-    expired_set = set(expired_list)
-    candidate_emails = list(dict.fromkeys(list(pending_list) + list(expired_list)))
-
-    if not candidate_emails:
-        return 0, []
-
-    raw_users = redis_cmd("HMGET", "portal_users", *candidate_emails) or []
+    # Group only pending / expired users by their assigned teamId
     grouped = {}
-
-    for email, val in zip(candidate_emails, raw_users):
-        if not val:
-            redis_cmd("SREM", "dc_q:pending", email)
-            redis_cmd("ZREM", "dc_q:expiring", email)
-            continue
-
+    for email, val in all_raw.items():
         user = json.loads(val) if isinstance(val, str) else val
         role = user.get("role")
         expires_at = int(user.get("expiresAt") or 0)
@@ -220,20 +273,13 @@ def process_once(failed_teams):
         need_action = None
         if role == "pending_teacher":
             need_action = "DESIGNER"
-        elif email in expired_set and expires_at > 0 and now >= expires_at:
+        elif role == "teacher" and expires_at > 0 and now >= expires_at:
             need_action = "MEMBER"
-        else:
-            # Clean up stale queue entry if status already changed
-            if role != "pending_teacher":
-                redis_cmd("SREM", "dc_q:pending", email)
-            if email in expired_set and (expires_at == 0 or now < expires_at):
-                redis_cmd("ZREM", "dc_q:expiring", email)
+
+        if not need_action:
             continue
 
         team_id = user.get("teamId") or DEFAULT_TEAM_ID
-        if team_id in failed_teams:
-            continue
-
         grouped.setdefault(team_id, []).append((email, user, need_action))
 
     if not grouped:
@@ -245,39 +291,51 @@ def process_once(failed_teams):
     for team_id, tasks in grouped.items():
         cookie_str = get_team_cookie(team_id)
         if not cookie_str:
-            msg = f"Cookie missing for {team_id}. Admin panel eken me account eke cookie eka danna."
+            msg = f"Cookie missing for {team_id}. Please add this account's cookie in Admin Panel."
             save_team_status(team_id, False, msg)
             team_errors.append(f"{team_id}: No cookie")
-            failed_teams.add(team_id)
             continue
 
+        # Isolated session per Canva Edu account so cookies never mix
         session = requests.Session(impersonate="chrome")
         team_processed = 0
 
         try:
             for email, user, need_action in tasks:
                 print(f"[{team_id}] Processing {email} -> {need_action}")
+                active_session = session
+                active_cookie = cookie_str
                 canva_uid = user.get("canvaUserId")
+
                 if not canva_uid:
-                    canva_uid = find_member_id(session, cookie_str, email)
+                    canva_uid = find_member_id(session, cookie_str, email, allow_full_scan=True)
+
+                    # Fallback: check if user actually joined one of the other Edu teams
                     if not canva_uid:
-                        user["lastError"] = "Canva team eke me email eka hoyaganna bari una. Mulinma Student widihata Join wenna."
+                        alt_tid, alt_cookie, alt_sess, alt_uid = find_member_across_other_teams(team_id, email)
+                        if alt_uid:
+                            print(f"[{team_id}] Found {email} in {alt_tid} instead — syncing teamId.")
+                            user["teamId"] = alt_tid
+                            canva_uid = alt_uid
+                            active_cookie = alt_cookie
+                            active_session = alt_sess
+
+                    if not canva_uid:
+                        user["lastError"] = NOT_FOUND_ERROR_MSG
                         if need_action == "DESIGNER":
                             user["role"] = "student"
                         redis_cmd("HSET", "portal_users", email, json.dumps(user))
-                        redis_cmd("SREM", "dc_q:pending", email)
-                        redis_cmd("ZREM", "dc_q:expiring", email)
                         print(f"[{team_id}] Member not found in Canva: {email}")
                         continue
+
                     user["canvaUserId"] = canva_uid
 
-                update_member_role(session, cookie_str, canva_uid, need_action)
+                update_member_role(active_session, active_cookie, canva_uid, need_action)
 
                 if need_action == "DESIGNER":
-                    new_expiry = now + HOURS_24_MS
                     user["role"] = "teacher"
                     user["activatedAt"] = now
-                    user["expiresAt"] = new_expiry
+                    user["expiresAt"] = now + HOURS_24_MS
                     user["unlockCount"] = int(user.get("unlockCount") or 0) + 1
                     user["lastError"] = ""
                     user["history"] = [
@@ -288,9 +346,6 @@ def process_once(failed_teams):
                             "badge": "24H ACTIVE",
                         }
                     ] + (user.get("history") or [])[:14]
-                    redis_cmd("HSET", "portal_users", email, json.dumps(user))
-                    redis_cmd("SREM", "dc_q:pending", email)
-                    redis_cmd("ZADD", "dc_q:expiring", str(new_expiry), email)
                 else:
                     user["role"] = "student"
                     user["lastError"] = ""
@@ -302,20 +357,17 @@ def process_once(failed_teams):
                             "badge": "STUDENT",
                         }
                     ] + (user.get("history") or [])[:14]
-                    redis_cmd("HSET", "portal_users", email, json.dumps(user))
-                    redis_cmd("ZREM", "dc_q:expiring", email)
-                    redis_cmd("SREM", "dc_q:pending", email)
 
+                redis_cmd("HSET", "portal_users", email, json.dumps(user))
                 team_processed += 1
                 total_processed += 1
-                time.sleep(3)
+                time.sleep(3)  # Safe delay
 
             save_team_status(team_id, True, f"Updated {team_processed} user(s) OK.")
         except Exception as e:
             err_msg = str(e)
             save_team_status(team_id, False, err_msg)
             team_errors.append(f"{team_id}: {err_msg}")
-            failed_teams.add(team_id)
             continue
 
     return total_processed, team_errors
@@ -325,23 +377,13 @@ def main():
     if not REDIS_URL or not REDIS_TOKEN:
         raise RuntimeError("Missing KV_REST_API_URL or KV_REST_API_TOKEN")
 
-    migrate_queues_once()
-
     total_processed = 0
     last_errors = []
-    failed_teams = set()
     start = time.time()
 
     try:
         while True:
-            elapsed = time.time() - start
-            # Signal to Vercel that a warm worker is already alive (prevents duplicate GitHub boots)
-            if (WARM_SECONDS - elapsed) > 15:
-                redis_cmd("SET", "dc_worker_warm", "1", "EX", "25")
-            else:
-                redis_cmd("DEL", "dc_worker_warm")
-
-            count, errs = process_once(failed_teams)
+            count, errs = process_once()
             total_processed += count
             if errs:
                 last_errors = errs
@@ -353,7 +395,7 @@ def main():
                 )
             if time.time() - start >= WARM_SECONDS:
                 break
-            time.sleep(4)
+            time.sleep(5)
 
         if last_errors:
             save_status(False, " | ".join(last_errors)[:400], total_processed)
@@ -362,11 +404,6 @@ def main():
     except Exception as e:
         save_status(False, str(e), total_processed)
         raise
-    finally:
-        try:
-            redis_cmd("DEL", "dc_worker_warm")
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":
