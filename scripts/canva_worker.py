@@ -9,7 +9,7 @@ from curl_cffi import requests
 REDIS_URL = (os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
 REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN") or ""
 HOURS_24_MS = 24 * 60 * 60 * 1000
-WARM_SECONDS = 90  # Aluth requests awoth ikmanata ganna 90s aharila innawa
+WARM_SECONDS = 90
 DEFAULT_TEAM_ID = "team_default"
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
@@ -169,21 +169,24 @@ def fetch_search_page(session, headers, url):
 
 
 def find_member_id(session, cookie_str, email, allow_full_scan=True):
-    headers, _ = build_headers(cookie_str, "searchbrandmembers")
+    headers, brand_id = build_headers(cookie_str, "searchbrandmembers")
     email_low = email.strip().lower()
     norm_target = normalize_email(email_low)
     prefix_low = email_low.split("@")[0]
 
-    # 1. Fast targeted searches (full email, searchEmail=true, and username prefix)
+    print(f"[DEBUG] Searching {email_low} in brand={brand_id}")
+
     search_urls = [
-        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}",
-        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}",
-        f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(prefix_low)}",
+        ("email_true", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}"),
+        ("email_bare", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail&projection=B&projection=C&projection=D&limit=50&query={quote(email_low)}"),
+        ("prefix", f"https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=50&query={quote(prefix_low)}"),
     ]
 
-    for idx, url in enumerate(search_urls):
+    for tag, url in search_urls:
         data = fetch_search_page(session, headers, url)
         results = data.get("results") or []
+        sample = json.dumps(results[0])[:220] if results else "EMPTY"
+        print(f"[DEBUG] query={tag} keys={list(data.keys())} count={len(results)} sample={sample}")
 
         for item in results:
             if item_matches_email(item, email_low, norm_target):
@@ -191,8 +194,7 @@ def find_member_id(session, cookie_str, email, allow_full_scan=True):
                 if uid:
                     return uid
 
-        # Exact email query returned exactly 1 user (even if Canva masked email in projection)
-        if idx in (0, 1) and len(results) == 1:
+        if tag in ("email_true", "email_bare") and len(results) == 1:
             uid = extract_user_id(results[0])
             if uid:
                 return uid
@@ -200,15 +202,21 @@ def find_member_id(session, cookie_str, email, allow_full_scan=True):
     if not allow_full_scan:
         return None
 
-    # 2. Full paginated member scan (handles >100 members and freshly joined LTI users not yet indexed)
     base_list_url = "https://www.canva.com/_ajax/profilesearch/search_brand_members?searchEmail=true&projection=B&projection=C&projection=D&limit=100"
     continuation = None
     seen_tokens = set()
+    total_scanned = 0
 
-    for _ in range(15):  # Up to 1,500 members
+    for page in range(1, 16):
         url = f"{base_list_url}&continuation={quote(str(continuation))}" if continuation else base_list_url
         data = fetch_search_page(session, headers, url)
         results = data.get("results") or []
+        total_scanned += len(results)
+
+        if page == 1:
+            sample = json.dumps(results[0])[:220] if results else "EMPTY"
+            non_result_meta = {k: str(v)[:60] for k, v in data.items() if k != "results"}
+            print(f"[DEBUG] fullscan page=1 count={len(results)} meta={non_result_meta} sample={sample}")
 
         for item in results:
             if item_matches_email(item, email_low, norm_target):
@@ -216,13 +224,14 @@ def find_member_id(session, cookie_str, email, allow_full_scan=True):
                 if uid:
                     return uid
 
-        next_token = data.get("continuation") or data.get("nextContinuation") or data.get("cursor")
+        next_token = data.get("continuation") or data.get("nextContinuation") or data.get("cursor") or data.get("next")
         if not next_token or next_token in seen_tokens or len(results) == 0:
             break
         seen_tokens.add(next_token)
         continuation = next_token
         time.sleep(0.35)
 
+    print(f"[DEBUG] fullscan finished total_scanned={total_scanned} for {email_low}")
     return None
 
 
@@ -263,7 +272,6 @@ def process_once():
     all_raw = redis_hgetall("portal_users")
     now = int(time.time() * 1000)
 
-    # Group only pending / expired users by their assigned teamId
     grouped = {}
     for email, val in all_raw.items():
         user = json.loads(val) if isinstance(val, str) else val
@@ -296,7 +304,6 @@ def process_once():
             team_errors.append(f"{team_id}: No cookie")
             continue
 
-        # Isolated session per Canva Edu account so cookies never mix
         session = requests.Session(impersonate="chrome")
         team_processed = 0
 
@@ -310,7 +317,6 @@ def process_once():
                 if not canva_uid:
                     canva_uid = find_member_id(session, cookie_str, email, allow_full_scan=True)
 
-                    # Fallback: check if user actually joined one of the other Edu teams
                     if not canva_uid:
                         alt_tid, alt_cookie, alt_sess, alt_uid = find_member_across_other_teams(team_id, email)
                         if alt_uid:
@@ -361,7 +367,7 @@ def process_once():
                 redis_cmd("HSET", "portal_users", email, json.dumps(user))
                 team_processed += 1
                 total_processed += 1
-                time.sleep(3)  # Safe delay
+                time.sleep(3)
 
             save_team_status(team_id, True, f"Updated {team_processed} user(s) OK.")
         except Exception as e:
